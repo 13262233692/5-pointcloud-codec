@@ -20,14 +20,27 @@ type BitstreamHeader struct {
 	BoundsMinY  float64
 	BoundsMinZ  float64
 	VoxelSize   float64
-	LatentDim   uint32
-	QuantStep   float64
+	CenterX     float64
+	CenterY     float64
+	CenterZ     float64
+	ScaleX      float64
+	ScaleY      float64
+	ScaleZ      float64
+	RotXX       float64
+	RotXY       float64
+	RotXZ       float64
+	RotYX       float64
+	RotYY       float64
+	RotYZ       float64
+	RotZX       float64
+	RotZY       float64
+	RotZZ       float64
 }
 
 type EncodedVoxel struct {
-	IndexX, IndexY, IndexZ uint32
-	LatentCodes            []uint8
-	PointCount             uint32
+	IndexX, IndexY, IndexZ uint16
+	OffsetQX, OffsetQY, OffsetQZ int8
+	R, G, B                 uint8
 }
 
 type Bitstream struct {
@@ -37,15 +50,36 @@ type Bitstream struct {
 }
 
 const (
-	MagicNumber    = 0x50434F44
-	CurrentVersion = 1
-	HeaderSize     = 64
-	MaxVoxelCount  = 5000000
+	MagicNumber       = 0x50434F44
+	CurrentVersion    = 3
+	HeaderSize        = 256
+	MaxVoxelCount     = 5000000
+	GeometryPrecision = 128
 )
 
+func quantizeOffset(offset float64, voxelSize float64) int8 {
+	normalized := offset / voxelSize
+	q := int(math.Round(normalized * GeometryPrecision))
+	if q < -128 {
+		return -128
+	}
+	if q > 127 {
+		return 127
+	}
+	return int8(q)
+}
+
+func dequantizeOffset(q int8, voxelSize float64) float64 {
+	return float64(q) / float64(GeometryPrecision) * voxelSize
+}
+
 func Encode(pc *pointcloud.PointCloud, depth int, quantStep float64, ae *autoencoder.AutoEncoder) (*Bitstream, error) {
-	ot := octree.NewOctree(pc, depth)
+	transform := pc.ComputeAdaptiveTransform()
+	transformedPC := pc.ApplyTransform(transform)
+
+	ot := octree.NewOctree(transformedPC, depth)
 	voxelFeatures := ot.GetVoxelFeatures()
+	voxelIndexMap := ot.GetVoxelIndexMap()
 
 	header := BitstreamHeader{
 		Magic:       MagicNumber,
@@ -57,28 +91,69 @@ func Encode(pc *pointcloud.PointCloud, depth int, quantStep float64, ae *autoenc
 		BoundsMinY:  ot.BoundsMin[1],
 		BoundsMinZ:  ot.BoundsMin[2],
 		VoxelSize:   ot.VoxelSize,
-		LatentDim:   autoencoder.LatentDim,
-		QuantStep:   quantStep,
+		CenterX:     transform.CenterX,
+		CenterY:     transform.CenterY,
+		CenterZ:     transform.CenterZ,
+		ScaleX:      transform.ScaleX,
+		ScaleY:      transform.ScaleY,
+		ScaleZ:      transform.ScaleZ,
+		RotXX:       transform.RotXX,
+		RotXY:       transform.RotXY,
+		RotXZ:       transform.RotXZ,
+		RotYX:       transform.RotYX,
+		RotYY:       transform.RotYY,
+		RotYZ:       transform.RotYZ,
+		RotZX:       transform.RotZX,
+		RotZY:       transform.RotZY,
+		RotZZ:       transform.RotZZ,
 	}
 
 	encodedVoxels := make([]EncodedVoxel, len(voxelFeatures))
 	for i, vf := range voxelFeatures {
-		featureVec := []float64{
-			vf.CentroidX, vf.CentroidY, vf.CentroidZ,
-			vf.R, vf.G, vf.B,
-			float64(vf.PointCount),
-			vf.VarianceX, vf.VarianceY, vf.VarianceZ,
+		voxelCenterX := header.BoundsMinX + float64(vf.Index.X)*ot.VoxelSize + ot.VoxelSize*0.5
+		voxelCenterY := header.BoundsMinY + float64(vf.Index.Y)*ot.VoxelSize + ot.VoxelSize*0.5
+		voxelCenterZ := header.BoundsMinZ + float64(vf.Index.Z)*ot.VoxelSize + ot.VoxelSize*0.5
+
+		offsetX := vf.CentroidX - voxelCenterX
+		offsetY := vf.CentroidY - voxelCenterY
+		offsetZ := vf.CentroidZ - voxelCenterZ
+
+		var smoothR, smoothG, smoothB float64
+		nbrCount := 1.0
+		smoothR += float64(vf.R)
+		smoothG += float64(vf.G)
+		smoothB += float64(vf.B)
+
+		nbrIndices := ot.GetNeighborIndices(vf.Index)
+		for _, ni := range nbrIndices {
+			if vIdx, ok := voxelIndexMap[ni]; ok {
+				nf := voxelFeatures[vIdx]
+				w := 0.3
+				smoothR += w * float64(nf.R)
+				smoothG += w * float64(nf.G)
+				smoothB += w * float64(nf.B)
+				nbrCount += w
+			}
 		}
 
-		latent := ae.Encode(featureVec)
-		quantized := quantize(latent, quantStep)
+		smoothR /= nbrCount
+		smoothG /= nbrCount
+		smoothB /= nbrCount
+
+		blendedR := float64(vf.R)*0.7 + smoothR*0.3
+		blendedG := float64(vf.G)*0.7 + smoothG*0.3
+		blendedB := float64(vf.B)*0.7 + smoothB*0.3
 
 		encodedVoxels[i] = EncodedVoxel{
-			IndexX:      vf.Index.X,
-			IndexY:      vf.Index.Y,
-			IndexZ:      vf.Index.Z,
-			LatentCodes: quantized,
-			PointCount:  uint32(vf.PointCount),
+			IndexX:   uint16(vf.Index.X),
+			IndexY:   uint16(vf.Index.Y),
+			IndexZ:   uint16(vf.Index.Z),
+			OffsetQX: quantizeOffset(offsetX, ot.VoxelSize),
+			OffsetQY: quantizeOffset(offsetY, ot.VoxelSize),
+			OffsetQZ: quantizeOffset(offsetZ, ot.VoxelSize),
+			R:        uint8(clampF(blendedR, 0, 255)),
+			G:        uint8(clampF(blendedG, 0, 255)),
+			B:        uint8(clampF(blendedB, 0, 255)),
 		}
 	}
 
@@ -91,36 +166,18 @@ func Encode(pc *pointcloud.PointCloud, depth int, quantStep float64, ae *autoenc
 	}, nil
 }
 
-func quantize(latent []float64, step float64) []uint8 {
-	quantized := make([]uint8, len(latent))
-	for i, v := range latent {
-		q := int(math.Round(v / step))
-		if q < 0 {
-			q = 0
-		}
-		if q > 255 {
-			q = 255
-		}
-		quantized[i] = uint8(q)
+func clampF(v, min, max float64) float64 {
+	if v < min {
+		return min
 	}
-	return quantized
-}
-
-func dequantize(quantized []uint8, step float64) []float64 {
-	latent := make([]float64, len(quantized))
-	for i, q := range quantized {
-		latent[i] = float64(q) * step
+	if v > max {
+		return max
 	}
-	return latent
+	return v
 }
 
 func serializeBitstream(header BitstreamHeader, voxels []EncodedVoxel) []byte {
-	dataSize := HeaderSize
-	for _, v := range voxels {
-		dataSize += 16 + len(v.LatentCodes)
-	}
-
-	buf := make([]byte, HeaderSize, dataSize)
+	buf := make([]byte, HeaderSize)
 
 	binary.BigEndian.PutUint32(buf[0:4], header.Magic)
 	binary.BigEndian.PutUint32(buf[4:8], header.Version)
@@ -131,17 +188,32 @@ func serializeBitstream(header BitstreamHeader, voxels []EncodedVoxel) []byte {
 	putFloat64BE(buf[28:36], header.BoundsMinY)
 	putFloat64BE(buf[36:44], header.BoundsMinZ)
 	putFloat64BE(buf[44:52], header.VoxelSize)
-	binary.BigEndian.PutUint32(buf[52:56], header.LatentDim)
-	putFloat64BE(buf[56:64], header.QuantStep)
+	putFloat64BE(buf[64:72], header.CenterX)
+	putFloat64BE(buf[72:80], header.CenterY)
+	putFloat64BE(buf[80:88], header.CenterZ)
+	putFloat64BE(buf[88:96], header.ScaleX)
+	putFloat64BE(buf[96:104], header.ScaleY)
+	putFloat64BE(buf[104:112], header.ScaleZ)
+	putFloat64BE(buf[112:120], header.RotXX)
+	putFloat64BE(buf[120:128], header.RotXY)
+	putFloat64BE(buf[128:136], header.RotXZ)
+	putFloat64BE(buf[136:144], header.RotYX)
+	putFloat64BE(buf[144:152], header.RotYY)
+	putFloat64BE(buf[152:160], header.RotYZ)
+	putFloat64BE(buf[160:168], header.RotZX)
+	putFloat64BE(buf[168:176], header.RotZY)
+	putFloat64BE(buf[176:184], header.RotZZ)
 
 	for _, v := range voxels {
-		voxelBuf := make([]byte, 16+len(v.LatentCodes))
-		binary.BigEndian.PutUint32(voxelBuf[0:4], v.IndexX)
-		binary.BigEndian.PutUint32(voxelBuf[4:8], v.IndexY)
-		binary.BigEndian.PutUint32(voxelBuf[8:12], v.IndexZ)
-		binary.BigEndian.PutUint32(voxelBuf[12:16], v.PointCount)
-		copy(voxelBuf[16:], v.LatentCodes)
+		voxelBuf := make([]byte, 9)
+		binary.BigEndian.PutUint16(voxelBuf[0:2], v.IndexX)
+		binary.BigEndian.PutUint16(voxelBuf[2:4], v.IndexY)
+		binary.BigEndian.PutUint16(voxelBuf[4:6], v.IndexZ)
+		voxelBuf[6] = byte(v.OffsetQX)
+		voxelBuf[7] = byte(v.OffsetQY)
+		voxelBuf[8] = byte(v.OffsetQZ)
 		buf = append(buf, voxelBuf...)
+		buf = append(buf, v.R, v.G, v.B)
 	}
 
 	return buf
@@ -153,6 +225,32 @@ func putFloat64BE(buf []byte, v float64) {
 
 func readFloat64BE(buf []byte, offset int) float64 {
 	return math.Float64frombits(binary.BigEndian.Uint64(buf[offset : offset+8]))
+}
+
+func headerToTransform(header BitstreamHeader) pointcloud.AffineTransform {
+	return pointcloud.AffineTransform{
+		CenterX: header.CenterX,
+		CenterY: header.CenterY,
+		CenterZ: header.CenterZ,
+		ScaleX:  header.ScaleX,
+		ScaleY:  header.ScaleY,
+		ScaleZ:  header.ScaleZ,
+		RotXX:   header.RotXX,
+		RotXY:   header.RotXY,
+		RotXZ:   header.RotXZ,
+		RotYX:   header.RotYX,
+		RotYY:   header.RotYY,
+		RotYZ:   header.RotYZ,
+		RotZX:   header.RotZX,
+		RotZY:   header.RotZY,
+		RotZZ:   header.RotZZ,
+	}
+}
+
+type voxelEntry struct {
+	idxX, idxY, idxZ uint16
+	offsetQX, offsetQY, offsetQZ int8
+	r, g, b          uint8
 }
 
 func Decode(bitstreamData []byte, ae *autoencoder.AutoEncoder) (*pointcloud.PointCloud, *BitstreamHeader, error) {
@@ -170,8 +268,24 @@ func Decode(bitstreamData []byte, ae *autoencoder.AutoEncoder) (*pointcloud.Poin
 		BoundsMinY:  readFloat64BE(bitstreamData, 28),
 		BoundsMinZ:  readFloat64BE(bitstreamData, 36),
 		VoxelSize:   readFloat64BE(bitstreamData, 44),
-		LatentDim:   binary.BigEndian.Uint32(bitstreamData[52:56]),
-		QuantStep:   readFloat64BE(bitstreamData, 56),
+	}
+
+	if header.Version >= 2 && len(bitstreamData) >= 184 {
+		header.CenterX = readFloat64BE(bitstreamData, 64)
+		header.CenterY = readFloat64BE(bitstreamData, 72)
+		header.CenterZ = readFloat64BE(bitstreamData, 80)
+		header.ScaleX = readFloat64BE(bitstreamData, 88)
+		header.ScaleY = readFloat64BE(bitstreamData, 96)
+		header.ScaleZ = readFloat64BE(bitstreamData, 104)
+		header.RotXX = readFloat64BE(bitstreamData, 112)
+		header.RotXY = readFloat64BE(bitstreamData, 120)
+		header.RotXZ = readFloat64BE(bitstreamData, 128)
+		header.RotYX = readFloat64BE(bitstreamData, 136)
+		header.RotYY = readFloat64BE(bitstreamData, 144)
+		header.RotYZ = readFloat64BE(bitstreamData, 152)
+		header.RotZX = readFloat64BE(bitstreamData, 160)
+		header.RotZY = readFloat64BE(bitstreamData, 168)
+		header.RotZZ = readFloat64BE(bitstreamData, 176)
 	}
 
 	if header.Magic != MagicNumber {
@@ -183,64 +297,118 @@ func Decode(bitstreamData []byte, ae *autoencoder.AutoEncoder) (*pointcloud.Poin
 	}
 
 	offset := HeaderSize
-	points := make([]pointcloud.Point, 0, header.VoxelCount)
+	entries := make([]voxelEntry, 0, header.VoxelCount)
+	colorMap := make(map[[3]uint16][3]uint8)
+
+	entrySize := 12
+	if header.Version >= 3 {
+		entrySize = 12
+	}
 
 	for v := uint32(0); v < header.VoxelCount; v++ {
-		if offset+16 > len(bitstreamData) {
+		if offset+entrySize > len(bitstreamData) {
 			break
 		}
 
-		idxX := binary.BigEndian.Uint32(bitstreamData[offset : offset+4])
-		idxY := binary.BigEndian.Uint32(bitstreamData[offset+4 : offset+8])
-		idxZ := binary.BigEndian.Uint32(bitstreamData[offset+8 : offset+12])
-		offset += 16
+		idxX := binary.BigEndian.Uint16(bitstreamData[offset : offset+2])
+		idxY := binary.BigEndian.Uint16(bitstreamData[offset+2 : offset+4])
+		idxZ := binary.BigEndian.Uint16(bitstreamData[offset+4 : offset+6])
+		oqX := int8(bitstreamData[offset+6])
+		oqY := int8(bitstreamData[offset+7])
+		oqZ := int8(bitstreamData[offset+8])
+		r := bitstreamData[offset+9]
+		g := bitstreamData[offset+10]
+		b := bitstreamData[offset+11]
+		offset += 12
 
-		latentDim := int(header.LatentDim)
-		if latentDim <= 0 || latentDim > 256 {
-			break
+		key := [3]uint16{idxX, idxY, idxZ}
+		colorMap[key] = [3]uint8{r, g, b}
+		entries = append(entries, voxelEntry{
+			idxX: idxX, idxY: idxY, idxZ: idxZ,
+			offsetQX: oqX, offsetQY: oqY, offsetQZ: oqZ,
+			r: r, g: g, b: b,
+		})
+	}
+
+	resolution := uint32(1) << header.OctreeDepth
+	_ = resolution
+
+	smoothedEntries := make([]voxelEntry, len(entries))
+	for i, e := range entries {
+		smoothed := e
+
+		var sumR, sumG, sumB float64
+		nbrCount := 1.0
+		sumR += float64(e.r)
+		sumG += float64(e.g)
+		sumB += float64(e.b)
+
+		for dx := -1; dx <= 1; dx++ {
+			for dy := -1; dy <= 1; dy++ {
+				for dz := -1; dz <= 1; dz++ {
+					if dx == 0 && dy == 0 && dz == 0 {
+						continue
+					}
+					nx := int(e.idxX) + dx
+					ny := int(e.idxY) + dy
+					nz := int(e.idxZ) + dz
+					nkey := [3]uint16{uint16(nx), uint16(ny), uint16(nz)}
+					if nc, ok := colorMap[nkey]; ok {
+						dist := math.Sqrt(float64(dx*dx+dy*dy+dz*dz))
+						w := 0.2 / dist
+						sumR += w * float64(nc[0])
+						sumG += w * float64(nc[1])
+						sumB += w * float64(nc[2])
+						nbrCount += w
+					}
+				}
+			}
 		}
-		if offset+latentDim > len(bitstreamData) {
-			break
-		}
 
-		quantized := make([]uint8, latentDim)
-		copy(quantized, bitstreamData[offset:offset+latentDim])
-		offset += latentDim
+		smoothR := float64(e.r)*0.85 + (sumR/nbrCount)*0.15
+		smoothG := float64(e.g)*0.85 + (sumG/nbrCount)*0.15
+		smoothB := float64(e.b)*0.85 + (sumB/nbrCount)*0.15
 
-		latent := dequantize(quantized, header.QuantStep)
-		decoded := ae.Decode(latent)
+		smoothed.r = uint8(clampF(smoothR, 0, 255))
+		smoothed.g = uint8(clampF(smoothG, 0, 255))
+		smoothed.b = uint8(clampF(smoothB, 0, 255))
 
-		px := header.BoundsMinX + float64(idxX)*header.VoxelSize + header.VoxelSize*0.5
-		py := header.BoundsMinY + float64(idxY)*header.VoxelSize + header.VoxelSize*0.5
-		pz := header.BoundsMinZ + float64(idxZ)*header.VoxelSize + header.VoxelSize*0.5
+		smoothedEntries[i] = smoothed
+	}
 
-		r := clampUint8(decoded[3])
-		g := clampUint8(decoded[4])
-		b := clampUint8(decoded[5])
+	points := make([]pointcloud.Point, 0, len(smoothedEntries))
+	voxelSize := header.VoxelSize
 
-		pt := pointcloud.Point{
+	for _, entry := range smoothedEntries {
+		voxelCenterX := header.BoundsMinX + float64(entry.idxX)*voxelSize + voxelSize*0.5
+		voxelCenterY := header.BoundsMinY + float64(entry.idxY)*voxelSize + voxelSize*0.5
+		voxelCenterZ := header.BoundsMinZ + float64(entry.idxZ)*voxelSize + voxelSize*0.5
+
+		px := voxelCenterX + dequantizeOffset(entry.offsetQX, voxelSize)
+		py := voxelCenterY + dequantizeOffset(entry.offsetQY, voxelSize)
+		pz := voxelCenterZ + dequantizeOffset(entry.offsetQZ, voxelSize)
+
+		points = append(points, pointcloud.Point{
 			X: px,
 			Y: py,
 			Z: pz,
-			R: r,
-			G: g,
-			B: b,
+			R: entry.r,
+			G: entry.g,
+			B: entry.b,
+		})
+	}
+
+	reconstructedPC := pointcloud.NewPointCloud(points)
+
+	if header.Version >= 2 {
+		hasTransform := header.RotXX != 0 || header.RotYY != 0 || header.RotZZ != 0
+		if hasTransform {
+			transform := headerToTransform(header)
+			reconstructedPC = reconstructedPC.InverseTransform(transform)
 		}
-
-		points = append(points, pt)
 	}
 
-	return pointcloud.NewPointCloud(points), &header, nil
-}
-
-func clampUint8(v float64) uint8 {
-	if v < 0 {
-		return 0
-	}
-	if v > 255 {
-		return 255
-	}
-	return uint8(v)
+	return reconstructedPC, &header, nil
 }
 
 func CompressionRatio(originalSize, compressedSize int64) float64 {

@@ -19,7 +19,6 @@ type Voxel struct {
 
 type OctreeNode struct {
 	Children [8]*OctreeNode
-	Voxels   []Voxel
 	IsLeaf   bool
 	Depth    int
 	MinX, MinY, MinZ float64
@@ -33,6 +32,8 @@ type Octree struct {
 	BoundsMin [3]float64
 	BoundsMax [3]float64
 	VoxelSize float64
+	voxelMap  map[OctantIndex]int
+	resolution uint32
 }
 
 func NewOctree(pc *pointcloud.PointCloud, depth int) *Octree {
@@ -42,10 +43,11 @@ func NewOctree(pc *pointcloud.PointCloud, depth int) *Octree {
 	voxelSize := maxExtent / float64(uint32(1)<<uint(depth))
 
 	ot := &Octree{
-		Depth:     depth,
-		BoundsMin: [3]float64{minX - padding, minY - padding, minZ - padding},
-		BoundsMax: [3]float64{minX - padding + maxExtent, minY - padding + maxExtent, minZ - padding + maxExtent},
-		VoxelSize: voxelSize,
+		Depth:      depth,
+		BoundsMin:  [3]float64{minX - padding, minY - padding, minZ - padding},
+		BoundsMax:  [3]float64{minX - padding + maxExtent, minY - padding + maxExtent, minZ - padding + maxExtent},
+		VoxelSize:  voxelSize,
+		resolution: uint32(1) << uint(depth),
 	}
 
 	ot.Root = &OctreeNode{
@@ -57,35 +59,37 @@ func NewOctree(pc *pointcloud.PointCloud, depth int) *Octree {
 		Size:   maxExtent,
 	}
 
-	resolution := uint32(1) << uint(depth)
 	voxelMap := make(map[OctantIndex][]pointcloud.Point)
 
 	for _, p := range pc.Points {
 		vx := uint32((p.X - ot.BoundsMin[0]) / voxelSize)
 		vy := uint32((p.Y - ot.BoundsMin[1]) / voxelSize)
 		vz := uint32((p.Z - ot.BoundsMin[2]) / voxelSize)
-		if vx >= resolution {
-			vx = resolution - 1
+		if vx >= ot.resolution {
+			vx = ot.resolution - 1
 		}
-		if vy >= resolution {
-			vy = resolution - 1
+		if vy >= ot.resolution {
+			vy = ot.resolution - 1
 		}
-		if vz >= resolution {
-			vz = resolution - 1
+		if vz >= ot.resolution {
+			vz = ot.resolution - 1
 		}
 		idx := OctantIndex{X: vx, Y: vy, Z: vz}
 		voxelMap[idx] = append(voxelMap[idx], p)
 	}
 
 	ot.Voxels = make([]Voxel, 0, len(voxelMap))
+	ot.voxelMap = make(map[OctantIndex]int, len(voxelMap))
 	for idx, pts := range voxelMap {
 		centroid := computeCentroid(pts)
+		i := len(ot.Voxels)
 		ot.Voxels = append(ot.Voxels, Voxel{
 			Index:    idx,
 			Points:   pts,
 			Centroid: centroid,
 			Depth:    depth,
 		})
+		ot.voxelMap[idx] = i
 	}
 
 	ot.buildSubtree(ot.Root, pc.Points, depth)
@@ -168,46 +172,147 @@ func computeCentroid(pts []pointcloud.Point) pointcloud.Point {
 func (ot *Octree) GetVoxelFeatures() []VoxelFeature {
 	features := make([]VoxelFeature, len(ot.Voxels))
 	for i, v := range ot.Voxels {
-		features[i] = VoxelFeature{
-			Index:     v.Index,
-			CentroidX: v.Centroid.X,
-			CentroidY: v.Centroid.Y,
-			CentroidZ: v.Centroid.Z,
-			R:         float64(v.Centroid.R),
-			G:         float64(v.Centroid.G),
-			B:         float64(v.Centroid.B),
-			PointCount: len(v.Points),
-		}
+		features[i] = ot.computeVoxelFeature(v)
+	}
+	return features
+}
 
-		if len(v.Points) > 1 {
-			var varX, varY, varZ float64
-			for _, p := range v.Points {
-				dx := p.X - v.Centroid.X
-				dy := p.Y - v.Centroid.Y
-				dz := p.Z - v.Centroid.Z
-				varX += dx * dx
-				varY += dy * dy
-				varZ += dz * dz
+func (ot *Octree) computeVoxelFeature(v Voxel) VoxelFeature {
+	feature := VoxelFeature{
+		Index:      v.Index,
+		CentroidX:  v.Centroid.X,
+		CentroidY:  v.Centroid.Y,
+		CentroidZ:  v.Centroid.Z,
+		R:          float64(v.Centroid.R),
+		G:          float64(v.Centroid.G),
+		B:          float64(v.Centroid.B),
+		PointCount: len(v.Points),
+	}
+
+	if len(v.Points) > 1 {
+		var varX, varY, varZ float64
+		for _, p := range v.Points {
+			dx := p.X - v.Centroid.X
+			dy := p.Y - v.Centroid.Y
+			dz := p.Z - v.Centroid.Z
+			varX += dx * dx
+			varY += dy * dy
+			varZ += dz * dz
+		}
+		n := float64(len(v.Points))
+		feature.VarianceX = varX / n
+		feature.VarianceY = varY / n
+		feature.VarianceZ = varZ / n
+	}
+
+	nbrFeatures := ot.GetNeighborFeatures(v.Index)
+	if len(nbrFeatures) > 0 {
+		var nbrAvgX, nbrAvgY, nbrAvgZ float64
+		var nbrAvgR, nbrAvgG, nbrAvgB float64
+		for _, nf := range nbrFeatures {
+			nbrAvgX += nf.CentroidX
+			nbrAvgY += nf.CentroidY
+			nbrAvgZ += nf.CentroidZ
+			nbrAvgR += nf.R
+			nbrAvgG += nf.G
+			nbrAvgB += nf.B
+		}
+		nn := float64(len(nbrFeatures))
+		feature.NeighborAvgX = nbrAvgX / nn
+		feature.NeighborAvgY = nbrAvgY / nn
+		feature.NeighborAvgZ = nbrAvgZ / nn
+		feature.NeighborAvgR = nbrAvgR / nn
+		feature.NeighborAvgG = nbrAvgG / nn
+		feature.NeighborAvgB = nbrAvgB / nn
+		feature.NeighborCount = len(nbrFeatures)
+	}
+
+	return feature
+}
+
+func (ot *Octree) GetNeighborIndices(idx OctantIndex) []OctantIndex {
+	var neighbors []OctantIndex
+	for dx := -1; dx <= 1; dx++ {
+		for dy := -1; dy <= 1; dy++ {
+			for dz := -1; dz <= 1; dz++ {
+				if dx == 0 && dy == 0 && dz == 0 {
+					continue
+				}
+				nx := int(idx.X) + dx
+				ny := int(idx.Y) + dy
+				nz := int(idx.Z) + dz
+				if nx >= 0 && nx < int(ot.resolution) &&
+					ny >= 0 && ny < int(ot.resolution) &&
+					nz >= 0 && nz < int(ot.resolution) {
+					neighbors = append(neighbors, OctantIndex{X: uint32(nx), Y: uint32(ny), Z: uint32(nz)})
+				}
 			}
-			n := float64(len(v.Points))
-			features[i].VarianceX = varX / n
-			features[i].VarianceY = varY / n
-			features[i].VarianceZ = varZ / n
+		}
+	}
+	return neighbors
+}
+
+func (ot *Octree) GetNeighborFeatures(idx OctantIndex) []VoxelFeature {
+	neighborIndices := ot.GetNeighborIndices(idx)
+	var features []VoxelFeature
+	for _, ni := range neighborIndices {
+		if voxelIdx, ok := ot.voxelMap[ni]; ok {
+			features = append(features, ot.computeBaseVoxelFeature(ot.Voxels[voxelIdx]))
 		}
 	}
 	return features
 }
 
+func (ot *Octree) computeBaseVoxelFeature(v Voxel) VoxelFeature {
+	feature := VoxelFeature{
+		Index:      v.Index,
+		CentroidX:  v.Centroid.X,
+		CentroidY:  v.Centroid.Y,
+		CentroidZ:  v.Centroid.Z,
+		R:          float64(v.Centroid.R),
+		G:          float64(v.Centroid.G),
+		B:          float64(v.Centroid.B),
+		PointCount: len(v.Points),
+	}
+	if len(v.Points) > 1 {
+		var varX, varY, varZ float64
+		for _, p := range v.Points {
+			dx := p.X - v.Centroid.X
+			dy := p.Y - v.Centroid.Y
+			dz := p.Z - v.Centroid.Z
+			varX += dx * dx
+			varY += dy * dy
+			varZ += dz * dz
+		}
+		n := float64(len(v.Points))
+		feature.VarianceX = varX / n
+		feature.VarianceY = varY / n
+		feature.VarianceZ = varZ / n
+	}
+	return feature
+}
+
+func (ot *Octree) GetVoxelIndexMap() map[OctantIndex]int {
+	return ot.voxelMap
+}
+
 type VoxelFeature struct {
-	Index      OctantIndex
-	CentroidX  float64
-	CentroidY  float64
-	CentroidZ  float64
-	R, G, B    float64
-	PointCount int
-	VarianceX  float64
-	VarianceY  float64
-	VarianceZ  float64
+	Index        OctantIndex
+	CentroidX    float64
+	CentroidY    float64
+	CentroidZ    float64
+	R, G, B      float64
+	PointCount   int
+	VarianceX    float64
+	VarianceY    float64
+	VarianceZ    float64
+	NeighborAvgX float64
+	NeighborAvgY float64
+	NeighborAvgZ float64
+	NeighborAvgR float64
+	NeighborAvgG float64
+	NeighborAvgB float64
+	NeighborCount int
 }
 
 func (ot *Octree) ReconstructPointCloud() *pointcloud.PointCloud {

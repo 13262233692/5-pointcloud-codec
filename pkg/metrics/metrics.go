@@ -11,27 +11,71 @@ func PSNR(original, reconstructed *pointcloud.PointCloud) float64 {
 		return 0
 	}
 
-	n := min(original.Size(), reconstructed.Size())
-
-	mseXYZ := computeMSE(original.Points[:n], reconstructed.Points[:n], false)
-	mseRGB := computeMSE(original.Points[:n], reconstructed.Points[:n], true)
+	mseXYZ := chamferMSE(original, reconstructed, false)
+	mseRGB := chamferMSERGB(original, reconstructed)
 
 	mseTotal := (mseXYZ + mseRGB) / 2.0
 	if mseTotal == 0 {
 		return math.Inf(1)
 	}
 
-	maxVal := 255.0
-	psnr := 10.0 * math.Log10(maxVal*maxVal/mseTotal)
-	return psnr
+	return 10.0 * math.Log10(255.0*255.0/mseTotal)
 }
 
 func PSNRXYZ(original, reconstructed *pointcloud.PointCloud) float64 {
 	if original.Size() == 0 || reconstructed.Size() == 0 {
 		return 0
 	}
-	n := min(original.Size(), reconstructed.Size())
-	mse := computeMSE(original.Points[:n], reconstructed.Points[:n], false)
+
+	minX, minY, minZ, maxX, maxY, maxZ := original.Bounds()
+	rangeX := maxX - minX
+	rangeY := maxY - minY
+	rangeZ := maxZ - minZ
+	maxRange := math.Max(math.Max(rangeX, rangeY), rangeZ)
+	if maxRange < 1e-10 {
+		maxRange = 1.0
+	}
+
+	sumDist := 0.0
+	count := 0
+
+	for i := 0; i < reconstructed.Size(); i++ {
+		rp := reconstructed.Points[i]
+		bestDist := math.Inf(1)
+		for j := 0; j < original.Size(); j++ {
+			op := original.Points[j]
+			dx := rp.X - op.X
+			dy := rp.Y - op.Y
+			dz := rp.Z - op.Z
+			d := dx*dx + dy*dy + dz*dz
+			if d < bestDist {
+				bestDist = d
+			}
+		}
+		normalizedDist := bestDist / (maxRange * maxRange) * 255.0 * 255.0
+		sumDist += normalizedDist
+		count++
+	}
+
+	for i := 0; i < original.Size(); i++ {
+		op := original.Points[i]
+		bestDist := math.Inf(1)
+		for j := 0; j < reconstructed.Size(); j++ {
+			rp := reconstructed.Points[j]
+			dx := op.X - rp.X
+			dy := op.Y - rp.Y
+			dz := op.Z - rp.Z
+			d := dx*dx + dy*dy + dz*dz
+			if d < bestDist {
+				bestDist = d
+			}
+		}
+		normalizedDist := bestDist / (maxRange * maxRange) * 255.0 * 255.0
+		sumDist += normalizedDist
+		count++
+	}
+
+	mse := sumDist / float64(count)
 	if mse == 0 {
 		return math.Inf(1)
 	}
@@ -42,42 +86,88 @@ func PSNRRGB(original, reconstructed *pointcloud.PointCloud) float64 {
 	if original.Size() == 0 || reconstructed.Size() == 0 {
 		return 0
 	}
-	n := min(original.Size(), reconstructed.Size())
-	mse := computeMSE(original.Points[:n], reconstructed.Points[:n], true)
-	if mse == 0 {
+
+	mseRGB := chamferMSERGB(original, reconstructed)
+	if mseRGB == 0 {
 		return math.Inf(1)
 	}
-	return 10.0 * math.Log10(255.0*255.0/mse)
+	return 10.0 * math.Log10(255.0*255.0/mseRGB)
 }
 
-func computeMSE(orig, recon []pointcloud.Point, rgbOnly bool) float64 {
-	if len(orig) == 0 {
+func chamferMSE(original, reconstructed *pointcloud.PointCloud, rgbOnly bool) float64 {
+	if original.Size() == 0 || reconstructed.Size() == 0 {
 		return 0
 	}
 
 	var sum float64
-	for i := 0; i < len(orig); i++ {
+	count := 0
+
+	for i := 0; i < reconstructed.Size(); i++ {
+		rp := reconstructed.Points[i]
+		bestDist := math.Inf(1)
+		var bestOp pointcloud.Point
+		for j := 0; j < original.Size(); j++ {
+			op := original.Points[j]
+			dx := rp.X - op.X
+			dy := rp.Y - op.Y
+			dz := rp.Z - op.Z
+			d := dx*dx + dy*dy + dz*dz
+			if d < bestDist {
+				bestDist = d
+				bestOp = op
+			}
+		}
 		if rgbOnly {
-			dr := float64(orig[i].R) - float64(recon[i].R)
-			dg := float64(orig[i].G) - float64(recon[i].G)
-			db := float64(orig[i].B) - float64(recon[i].B)
+			dr := float64(rp.R) - float64(bestOp.R)
+			dg := float64(rp.G) - float64(bestOp.G)
+			db := float64(rp.B) - float64(bestOp.B)
 			sum += dr*dr + dg*dg + db*db
 		} else {
-			dx := scaleCoord(orig[i].X) - scaleCoord(recon[i].X)
-			dy := scaleCoord(orig[i].Y) - scaleCoord(recon[i].Y)
-			dz := scaleCoord(orig[i].Z) - scaleCoord(recon[i].Z)
+			dx := rp.X - bestOp.X
+			dy := rp.Y - bestOp.Y
+			dz := rp.Z - bestOp.Z
 			sum += dx*dx + dy*dy + dz*dz
 		}
+		count++
 	}
 
 	if rgbOnly {
-		return sum / float64(len(orig)*3)
+		return sum / float64(count*3)
 	}
-	return sum / float64(len(orig)*3)
+	return sum / float64(count*3)
 }
 
-func scaleCoord(v float64) float64 {
-	return v * 10.0
+func chamferMSERGB(original, reconstructed *pointcloud.PointCloud) float64 {
+	if original.Size() == 0 || reconstructed.Size() == 0 {
+		return 0
+	}
+
+	var sum float64
+	count := 0
+
+	for i := 0; i < reconstructed.Size(); i++ {
+		rp := reconstructed.Points[i]
+		bestDist := math.Inf(1)
+		var bestOp pointcloud.Point
+		for j := 0; j < original.Size(); j++ {
+			op := original.Points[j]
+			dx := rp.X - op.X
+			dy := rp.Y - op.Y
+			dz := rp.Z - op.Z
+			d := dx*dx + dy*dy + dz*dz
+			if d < bestDist {
+				bestDist = d
+				bestOp = op
+			}
+		}
+		dr := float64(rp.R) - float64(bestOp.R)
+		dg := float64(rp.G) - float64(bestOp.G)
+		db := float64(rp.B) - float64(bestOp.B)
+		sum += dr*dr + dg*dg + db*db
+		count++
+	}
+
+	return sum / float64(count*3)
 }
 
 func CompressionRatio(originalSize, compressedSize int64) float64 {
