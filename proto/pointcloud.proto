@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package pointcloud;
+
+option go_package = "github.com/pointcloud-codec/proto/pointcloud";
+
+service PointCloudCodec {
+  rpc Compress(CompressRequest) returns (CompressResponse);
+  rpc Decompress(DecompressRequest) returns (DecompressResponse);
+  rpc GetMetrics(MetricsRequest) returns (MetricsResponse);
+}
+
+message Point3D {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+  uint32 r = 4;
+  uint32 g = 5;
+  uint32 b = 6;
+}
+
+message PointCloud {
+  repeated Point3D points = 1;
+}
+
+message CompressRequest {
+  bytes file_data = 1;
+  string format = 2;
+  int32 octree_depth = 3;
+  float quantization_step = 4;
+}
+
+message CompressResponse {
+  bytes bitstream = 1;
+  int64 original_size = 2;
+  int64 compressed_size = 3;
+  double compression_ratio = 4;
+  int32 point_count = 5;
+  int32 voxel_count = 6;
+}
+
+message DecompressRequest {
+  bytes bitstream = 1;
+}
+
+message DecompressResponse {
+  PointCloud point_cloud = 1;
+  double psnr = 2;
+}
+
+message MetricsRequest {
+  bytes original_file_data = 1;
+  string format = 2;
+  bytes bitstream = 3;
+}
+
+message MetricsResponse {
+  double compression_ratio = 1;
+  double psnr_xyz = 2;
+  double psnr_rgb = 3;
+  int64 original_size = 4;
+  int64 compressed_size = 5;
+  int32 original_point_count = 6;
+  int32 reconstructed_point_count = 7;
+}
